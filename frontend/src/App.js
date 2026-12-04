@@ -63,7 +63,13 @@ const DocsPage = () => {
     { label: "3. Any scorecard URL → JSON (GET)", body:
 `curl "${base}/api/json?url=${encoded}" \\
   -H "Authorization: Bearer YOUR_TOKEN"` },
-    { label: "4. Batch response shape", body:
+    { label: "4. All matches in a tournament → JSON (GET)", body:
+`curl "${base}/api/cricheroes/tournament/1822013" \\
+  -H "Authorization: Bearer YOUR_TOKEN"` },
+    { label: "5. Same list, with full scorecards (max 50 per call)", body:
+`curl "${base}/api/cricheroes/tournament/1822013?scorecards=true&limit=20" \\
+  -H "Authorization: Bearer YOUR_TOKEN"` },
+    { label: "6. Batch response shape", body:
 `{
   "total": 3,
   "successful": 2,
@@ -78,7 +84,9 @@ const DocsPage = () => {
         "result": "Team A won by 78 runs",
         "venue": "...",
         "toss": "...",
-        "innings": [
+            "match_date": "2026-07-05",
+            "match_datetime": "2026-07-05T03:36:47.000Z",
+            "innings": [
           {
             "innings_number": 1,
             "team": "Team A",
@@ -128,6 +136,10 @@ const DocsPage = () => {
   -H "Content-Type: application/json" \\
   -d '{"url":"${sampleUrl}"}' \\
   -o scorecard.csv` },
+    { label: "4. Every match in a tournament → CSV", body:
+`curl -L "${base}/api/cricheroes/tournament/1822013/csv" \\
+  -H "Authorization: Bearer YOUR_TOKEN" \\
+  -o tournament-matches.csv` },
   ];
 
   const lovable = `// Supabase Edge Function: import-matches
@@ -156,8 +168,8 @@ export async function importMatches(matchIds: string[]) {
     const id = item.key;
     matchesRows.push({
       cricheroes_match_id: id,
-      title: card.match_title, venue: card.venue,
-      toss: card.toss, result: card.result, raw_url: card.url,
+      title: card.match_title, match_date: card.match_date,
+      venue: card.venue, toss: card.toss, result: card.result, raw_url: card.url,
     });
     for (const inn of card.innings) {
       for (const b of inn.batting) battingRows.push({
@@ -234,8 +246,8 @@ export async function importMatches(matchIds: string[]) {
         </div>
         <p className="text-sm text-neutral-600 mb-4 max-w-3xl">
           {tab === "json"
-            ? "Nested JSON, ideal for storing in Supabase / Firebase / any DB. Batch endpoint scrapes up to 50 match ids in parallel."
-            : "Downloadable CSV with Content-Disposition: attachment. Best for spreadsheets and one-off downloads."}
+            ? "Nested JSON, ideal for storing in Supabase / Firebase / any DB. Every scorecard includes match_date (India Standard Time) and match_datetime. Batch scrapes up to 50 match ids. A tournament id returns every match in that tournament."
+            : "Downloadable CSV with Content-Disposition: attachment. Scorecard files include the match date. The tournament CSV is one row per match."}
         </p>
 
         <div className="grid gap-4 md:grid-cols-2">
