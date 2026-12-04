@@ -4,8 +4,12 @@ Supports: Cricbuzz, ESPN Cricinfo, Cricheroes (via Bright Data residential proxy
 """
 from __future__ import annotations
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 from typing import Optional
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 import requests as _requests
 from bs4 import BeautifulSoup
@@ -26,6 +30,67 @@ class ScrapeError(Exception):
 
 class CloudflareBlocked(ScrapeError):
     pass
+
+
+_IST = ZoneInfo("Asia/Kolkata")
+_MONTHS = (
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
+_PAGE_DATE_RE = re.compile(
+    r"\b(\d{1,2}\s+(?:" + "|".join(_MONTHS) + r")\s+\d{4})\b",
+    re.I,
+)
+
+
+def match_date_parts(raw) -> tuple[str, str]:
+    """Return (YYYY-MM-DD in India Standard Time, original timestamp string).
+
+    Accepts an ISO-8601 string, a 'YYYY-MM-DD HH:MM:SS' string, or epoch
+    milliseconds. A naive timestamp is treated as UTC, which is how CricHeroes
+    sends match_start_time / start_datetime.
+    """
+    if raw is None or raw == "":
+        return "", ""
+    if isinstance(raw, (int, float)) or (isinstance(raw, str) and raw.isdigit()):
+        ms = int(raw)
+        # Values above 1e12 are milliseconds; smaller ones are seconds.
+        seconds = ms / 1000 if ms > 10_000_000_000 else ms
+        dt = datetime.fromtimestamp(seconds, tz=ZoneInfo("UTC"))
+        local = dt.astimezone(_IST)
+        return local.date().isoformat(), dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    text = str(raw).strip()
+    if not text:
+        return "", ""
+    iso = text.replace("Z", "+00:00")
+    if " " in iso and "T" not in iso:
+        iso = iso.replace(" ", "T", 1)
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return (text[:10] if len(text) >= 10 and text[4] == "-" else ""), text
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ZoneInfo("UTC"))
+    return dt.astimezone(_IST).date().isoformat(), text
+
+
+def _loose_page_date(text: str) -> tuple[str, str]:
+    """Best-effort calendar date from visible page text. Empty when none is found."""
+    if not text:
+        return "", ""
+    m = _PAGE_DATE_RE.search(text[:4000])
+    if not m:
+        return "", ""
+    raw = re.sub(r"\s+", " ", m.group(1)).strip()
+    for fmt in ("%d %B %Y", "%d %b %Y"):
+        try:
+            dt = datetime.strptime(raw, fmt).replace(tzinfo=_IST)
+            return dt.date().isoformat(), raw
+        except ValueError:
+            continue
+    return "", raw
 
 
 def _fetch_html(url: str) -> str:
@@ -75,6 +140,237 @@ def scrape(url: str) -> dict:
 # --------------------------- CRICHEROES ---------------------------
 
 _CRICHEROES_MATCH_RE = re.compile(r"/scorecard/(\d+)")
+_CRICHEROES_TEAM_CONCURRENCY = 4
+_CRICHEROES_MAX_TEAM_PAGES = 40
+# "This team hasn't played any matches yet."
+_CRICHEROES_NO_MATCHES_CODE = 20097
+
+
+def _cricheroes_headers() -> dict:
+    return {
+        "User-Agent": CRICHEROES_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Origin": "https://cricheroes.com",
+        "Referer": "https://cricheroes.com/",
+        "api-key": CRICHEROES_API_KEY,
+        "udid": CRICHEROES_UDID,
+        "device-type": "Chrome: 128.0.0.0",
+    }
+
+
+def _cricheroes_url(path: str) -> str:
+    if path.startswith("http://") or path.startswith("https://"):
+        return path
+    if path.startswith("/api/"):
+        return "https://api.cricheroes.in" + path
+    if not path.startswith("/"):
+        path = "/" + path
+    return f"{CRICHEROES_API_BASE}{path}"
+
+
+def _cricheroes_get(path: str, *, require_ok: bool = True) -> dict:
+    """GET one CricHeroes JSON API path.
+
+    Uses the Bright Data proxy when it is configured. The JSON API is also
+    reachable directly from some networks, so a missing proxy is not itself
+    an error — a Cloudflare block still raises CloudflareBlocked.
+    """
+    url = _cricheroes_url(path)
+    proxy = brightdata_proxy_url()
+    kwargs = {"headers": _cricheroes_headers(), "timeout": 90}
+    if proxy:
+        kwargs["proxies"] = {"http": proxy, "https": proxy}
+        kwargs["verify"] = False
+
+    last_error = None
+    response = None
+    for attempt in range(4):
+        try:
+            response = _requests.get(url, **kwargs)
+        except Exception as e:
+            last_error = e
+            time.sleep(1.2 * (attempt + 1))
+            continue
+        if response.status_code == 429 and attempt < 3:
+            try:
+                wait = int(response.headers.get("retry-after") or 8)
+            except ValueError:
+                wait = 8
+            time.sleep(min(max(wait, 1), 20))
+            continue
+        break
+    else:
+        response = None
+
+    if response is None:
+        raise ScrapeError(f"Failed to reach CricHeroes: {last_error}")
+
+    body = response.text or ""
+    if response.status_code == 403 or (
+        "Just a moment" in body or "cf-error-details" in body or "Attention Required" in body
+    ):
+        raise CloudflareBlocked(
+            "CricHeroes is protected by Cloudflare and blocked this request. "
+            "Configure BRIGHTDATA_PROXY_USER and BRIGHTDATA_PROXY_PASS on the server."
+        )
+    if response.status_code >= 400:
+        raise ScrapeError(f"CricHeroes API returned HTTP {response.status_code}.")
+    try:
+        payload = response.json()
+    except ValueError:
+        raise ScrapeError("CricHeroes API returned invalid JSON.")
+    if require_ok and not payload.get("status"):
+        err = (payload.get("error") or {}).get("message") or "Unknown error"
+        raise ScrapeError(f"CricHeroes API error: {err}")
+    return payload
+
+
+def _team_match_rows(team_id: str) -> list:
+    """Every match a team has played, following page.next."""
+    path = f"/team/get-team-match/{team_id}"
+    rows: list = []
+    seen: set = set()
+    for _ in range(_CRICHEROES_MAX_TEAM_PAGES):
+        if path in seen:
+            break
+        seen.add(path)
+        payload = _cricheroes_get(path, require_ok=False)
+        if not payload.get("status"):
+            err = payload.get("error") or {}
+            code = err.get("code")
+            message = str(err.get("message") or "")
+            if code == _CRICHEROES_NO_MATCHES_CODE or "hasn't played" in message.lower():
+                return rows
+            raise ScrapeError(f"CricHeroes API error: {message or 'Unknown error'}")
+        page_rows = payload.get("data") or []
+        if not isinstance(page_rows, list) or not page_rows:
+            break
+        rows.extend(page_rows)
+        nxt = ""
+        page = payload.get("page")
+        if isinstance(page, dict):
+            nxt = str(page.get("next") or "").strip()
+        if not nxt:
+            break
+        path = nxt
+    return rows
+
+
+def _summarize_team_match(row: dict) -> dict:
+    raw_dt = row.get("match_start_time") or row.get("start_datetime") or ""
+    match_date, match_datetime = match_date_parts(raw_dt)
+    venue = ", ".join(p for p in (row.get("ground_name") or "", row.get("city_name") or "") if p)
+    summary = row.get("match_summary") if isinstance(row.get("match_summary"), dict) else {}
+    result = (summary or {}).get("summary") or row.get("win_by") or row.get("match_result") or ""
+    match_id = str(row.get("match_id") or "")
+    return {
+        "match_id": match_id,
+        "match_date": match_date,
+        "match_datetime": match_datetime,
+        "status": str(row.get("status") or ""),
+        "team_a": str(row.get("team_a") or ""),
+        "team_b": str(row.get("team_b") or ""),
+        "team_a_id": str(row.get("team_a_id") or ""),
+        "team_b_id": str(row.get("team_b_id") or ""),
+        "team_a_score": str(row.get("team_a_summary") or ""),
+        "team_b_score": str(row.get("team_b_summary") or ""),
+        "result": str(result),
+        "venue": venue,
+        "round": str(row.get("tournament_round_name") or ""),
+        "overs": str(row.get("overs") or ""),
+        "tournament_id": str(row.get("tournament_id") or ""),
+        "tournament_name": str(row.get("tournament_name") or ""),
+        "url": (
+            f"https://cricheroes.com/scorecard/{match_id}/individual/match/live" if match_id else ""
+        ),
+    }
+
+
+def list_tournament_matches(tournament_id: str) -> dict:
+    """Every match in a CricHeroes tournament, including each match's date.
+
+    CricHeroes no longer serves a single tournament-matches route. The list is
+    rebuilt from each team's paginated match history and filtered to this
+    tournament. A match is returned once even though both teams report it.
+    """
+    if not str(tournament_id).isdigit():
+        raise ScrapeError("tournament_id must be numeric")
+
+    detail = _cricheroes_get(f"/tournament/get-tournament-detail/{tournament_id}")
+    info = detail.get("data") or {}
+    if not isinstance(info, dict) or not info.get("tournament_id"):
+        raise ScrapeError("CricHeroes returned no tournament for that id.")
+
+    teams_payload = _cricheroes_get(f"/tournament/get-tournament-teams/{tournament_id}", require_ok=False)
+    teams = teams_payload.get("data") if teams_payload.get("status") else None
+    if not isinstance(teams, list) or not teams:
+        teams = info.get("teams") or []
+
+    team_ids: list[str] = []
+    seen_teams: set = set()
+    for team in teams:
+        if not isinstance(team, dict):
+            continue
+        tid = str(team.get("team_id") or "").strip()
+        if tid and tid not in seen_teams:
+            seen_teams.add(tid)
+            team_ids.append(tid)
+
+    by_id: dict = {}
+    warnings: list = []
+
+    def _collect(team_id: str):
+        return team_id, _team_match_rows(team_id)
+
+    if team_ids:
+        workers = min(_CRICHEROES_TEAM_CONCURRENCY, len(team_ids))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_collect, team_id) for team_id in team_ids]
+            for fut in as_completed(futures):
+                try:
+                    team_id, rows = fut.result()
+                except ScrapeError as e:
+                    warnings.append(str(e))
+                    continue
+                except Exception as e:
+                    warnings.append(f"Failed to read matches for a team: {e}")
+                    continue
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    if str(row.get("tournament_id") or "") != str(tournament_id):
+                        continue
+                    match_id = str(row.get("match_id") or "")
+                    if match_id and match_id not in by_id:
+                        by_id[match_id] = _summarize_team_match(row)
+
+    matches = sorted(
+        by_id.values(),
+        key=lambda m: (m.get("match_datetime") or "", m.get("match_id") or ""),
+    )
+    from_date, from_dt = match_date_parts(info.get("from_date"))
+    to_date, to_dt = match_date_parts(info.get("to_date"))
+    advertised = info.get("match_count")
+    try:
+        advertised_count = int(advertised) if advertised not in (None, "") else len(matches)
+    except (TypeError, ValueError):
+        advertised_count = len(matches)
+
+    return {
+        "source": "cricheroes",
+        "tournament_id": str(info.get("tournament_id") or tournament_id),
+        "tournament_name": str(info.get("name") or ""),
+        "from_date": from_date,
+        "to_date": to_date,
+        "from_datetime": from_dt,
+        "to_datetime": to_dt,
+        "city": str(info.get("city_name") or ""),
+        "ball_type": str(info.get("ball_type") or ""),
+        "match_count": advertised_count,
+        "returned": len(matches),
+        "matches": matches,
+        "warnings": warnings,
+    }
 
 
 def _cricheroes_match_id(url: str) -> Optional[str]:
@@ -90,44 +386,7 @@ def _scrape_cricheroes(url: str) -> dict:
             "It should look like https://cricheroes.com/scorecard/<match_id>/..."
         )
 
-    proxy = brightdata_proxy_url()
-    if not proxy:
-        raise ScrapeError(
-            "CricHeroes is Cloudflare-protected. A Bright Data residential proxy is required. "
-            "Please configure BRIGHTDATA_PROXY_USER and BRIGHTDATA_PROXY_PASS on the server."
-        )
-
-    api_url = f"{CRICHEROES_API_BASE}/scorecard/get-scorecard/{match_id}"
-    headers = {
-        "User-Agent": CRICHEROES_UA,
-        "Accept": "application/json, text/plain, */*",
-        "Origin": "https://cricheroes.com",
-        "Referer": "https://cricheroes.com/",
-        "api-key": CRICHEROES_API_KEY,
-        "udid": CRICHEROES_UDID,
-        "device-type": "Chrome: 128.0.0.0",
-    }
-    try:
-        r = _requests.get(
-            api_url,
-            headers=headers,
-            proxies={"http": proxy, "https": proxy},
-            verify=False,
-            timeout=90,
-        )
-    except Exception as e:
-        raise ScrapeError(f"Failed to reach CricHeroes via proxy: {e}")
-
-    if r.status_code != 200:
-        raise ScrapeError(f"CricHeroes API returned HTTP {r.status_code}.")
-    try:
-        payload = r.json()
-    except ValueError:
-        raise ScrapeError("CricHeroes API returned invalid JSON.")
-    if not payload.get("status"):
-        err = (payload.get("error") or {}).get("message") or "Unknown error"
-        raise ScrapeError(f"CricHeroes API error: {err}")
-
+    payload = _cricheroes_get(f"/scorecard/get-scorecard/{match_id}")
     d = payload["data"]
 
     # Match meta
@@ -141,6 +400,7 @@ def _scrape_cricheroes(url: str) -> dict:
     venue = ", ".join([p for p in venue_parts if p])
     toss = d.get("toss_details") or ""
     result = (d.get("match_summary") or {}).get("summary") or d.get("match_result") or ""
+    match_date, match_datetime = match_date_parts(d.get("start_datetime") or d.get("match_start_time"))
 
     # Innings — merge each team's scorecard entries and sort by inning number
     innings_list = []
@@ -254,6 +514,8 @@ def _scrape_cricheroes(url: str) -> dict:
         "source": "cricheroes",
         "url": url,
         "match_title": match_title.strip(", "),
+        "match_date": match_date,
+        "match_datetime": match_datetime,
         "result": result,
         "venue": venue,
         "toss": toss,
@@ -262,6 +524,21 @@ def _scrape_cricheroes(url: str) -> dict:
 
 
 # --------------------------- CRICBUZZ ---------------------------
+
+def _cricbuzz_match_dates(html: str, url: str) -> tuple[str, str]:
+    """Read matchStartTimestamp for the scorecard's own match id."""
+    mid_m = re.search(r"/live-cricket-scorecard/(\d+)", url)
+    if not mid_m or not html:
+        return "", ""
+    match_id = mid_m.group(1)
+    ts_m = re.search(
+        rf'matchId\\?":{match_id}\\?".{{0,800}}?matchStartTimestamp\\?":(\d+)',
+        html,
+    )
+    if not ts_m:
+        return "", ""
+    return match_date_parts(ts_m.group(1))
+
 
 def _scrape_cricbuzz(html: str, url: str) -> dict:
     soup = BeautifulSoup(html, "lxml")
@@ -415,6 +692,8 @@ def _scrape_cricbuzz(html: str, url: str) -> dict:
     if not innings_list:
         raise ScrapeError("Could not parse the Cricbuzz scorecard structure.")
 
+    match_date, match_datetime = _cricbuzz_match_dates(html, url)
+
     # Venue / toss / format from other meta blocks
     venue = ""
     toss = ""
@@ -431,6 +710,8 @@ def _scrape_cricbuzz(html: str, url: str) -> dict:
         "source": "cricbuzz",
         "url": url,
         "match_title": match_title,
+        "match_date": match_date,
+        "match_datetime": match_datetime,
         "result": result,
         "venue": venue,
         "toss": toss,
@@ -543,10 +824,14 @@ def _scrape_cricinfo(html: str, url: str) -> dict:
     if not innings_list:
         raise ScrapeError("Could not parse the ESPN Cricinfo scorecard. The page structure may have changed.")
 
+    match_date, match_datetime = _loose_page_date(soup.get_text(" ", strip=True))
+
     return {
         "source": "cricinfo",
         "url": url,
         "match_title": match_title,
+        "match_date": match_date,
+        "match_datetime": match_datetime,
         "result": result,
         "venue": "",
         "toss": "",
@@ -566,6 +851,8 @@ def scorecard_to_csv(sc: dict) -> str:
     # Match info
     w.writerow(["MATCH INFO"])
     w.writerow(["Title", sc.get("match_title", "")])
+    w.writerow(["Date", sc.get("match_date", "")])
+    w.writerow(["Date Time", sc.get("match_datetime", "")])
     w.writerow(["Source", sc.get("source", "")])
     w.writerow(["URL", sc.get("url", "")])
     w.writerow(["Venue", sc.get("venue", "")])
@@ -616,4 +903,41 @@ def scorecard_to_csv(sc: dict) -> str:
         w.writerow([])
         w.writerow([])
 
+    return buf.getvalue()
+
+
+def tournament_matches_to_csv(tournament: dict) -> str:
+    """One row per match in a tournament list."""
+    import csv, io
+
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["TOURNAMENT"])
+    w.writerow(["Tournament ID", tournament.get("tournament_id", "")])
+    w.writerow(["Name", tournament.get("tournament_name", "")])
+    w.writerow(["From", tournament.get("from_date", "")])
+    w.writerow(["To", tournament.get("to_date", "")])
+    w.writerow(["City", tournament.get("city", "")])
+    w.writerow([])
+    w.writerow([
+        "Match ID", "Date", "Date Time", "Status", "Round",
+        "Team A", "Team A Score", "Team B", "Team B Score",
+        "Result", "Venue", "Overs", "URL",
+    ])
+    for m in tournament.get("matches") or []:
+        w.writerow([
+            m.get("match_id", ""),
+            m.get("match_date", ""),
+            m.get("match_datetime", ""),
+            m.get("status", ""),
+            m.get("round", ""),
+            m.get("team_a", ""),
+            m.get("team_a_score", ""),
+            m.get("team_b", ""),
+            m.get("team_b_score", ""),
+            m.get("result", ""),
+            m.get("venue", ""),
+            m.get("overs", ""),
+            m.get("url", ""),
+        ])
     return buf.getvalue()

@@ -18,7 +18,14 @@ from typing import List, Optional
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-from scrapers import scrape, scorecard_to_csv, ScrapeError, CloudflareBlocked  # noqa: E402
+from scrapers import (  # noqa: E402
+    scrape,
+    scorecard_to_csv,
+    list_tournament_matches,
+    tournament_matches_to_csv,
+    ScrapeError,
+    CloudflareBlocked,
+)
 
 
 # ---------------- Auth ----------------
@@ -74,6 +81,8 @@ async def root():
         "endpoints": {
             "single_json": "GET /api/cricheroes/{match_id}",
             "single_csv": "GET /api/cricheroes/{match_id}/csv",
+            "tournament_json": "GET /api/cricheroes/tournament/{tournament_id}",
+            "tournament_csv": "GET /api/cricheroes/tournament/{tournament_id}/csv",
             "any_url_json_get": "GET /api/json?url=...",
             "any_url_json_post": "POST /api/json  {url}",
             "any_url_csv_get": "GET /api/csv?url=...",
@@ -141,6 +150,97 @@ async def json_post(req: ScrapeRequest, _auth: None = Depends(require_api_token)
 
 def _cricheroes_url(match_id: str) -> str:
     return f"https://cricheroes.com/scorecard/{match_id}/individual/match/live"
+
+
+def _tournament_or_400(tournament_id: str) -> dict:
+    if not tournament_id.isdigit():
+        raise HTTPException(status_code=400, detail="tournament_id must be numeric")
+    try:
+        return list_tournament_matches(tournament_id)
+    except CloudflareBlocked as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except ScrapeError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except Exception as e:
+        logger.exception("tournament list failed")
+        raise HTTPException(status_code=500, detail=f"Unexpected error: {e}")
+
+
+async def _attach_scorecards(matches: list) -> list:
+    sem = asyncio.Semaphore(BATCH_CONCURRENCY)
+
+    async def one(match: dict) -> dict:
+        url = match.get("url") or ""
+        async with sem:
+            try:
+                card = await asyncio.to_thread(scrape, url)
+                return {**match, "scorecard": card}
+            except (CloudflareBlocked, ScrapeError) as e:
+                return {**match, "scorecard_error": str(e)}
+            except Exception as e:
+                logger.exception("tournament scorecard failed for %s", url)
+                return {**match, "scorecard_error": str(e)}
+
+    return list(await asyncio.gather(*[one(m) for m in matches]))
+
+
+@api_router.get("/cricheroes/tournament/{tournament_id}")
+async def cricheroes_tournament(
+    tournament_id: str,
+    scorecards: bool = False,
+    offset: int = 0,
+    limit: int = 0,
+    _auth: None = Depends(require_api_token),
+):
+    """Every match in a tournament. Each row includes the match date.
+
+    scorecards=true also fetches the full scorecard (same shape as
+    GET /api/cricheroes/{match_id}) for the page of matches. That page is
+    capped at MAX_BATCH. Omit it to receive the full list of dates, teams,
+    scores and results in one call.
+    """
+    if offset < 0 or limit < 0:
+        raise HTTPException(status_code=400, detail="offset and limit must be >= 0")
+    if scorecards and limit > MAX_BATCH:
+        raise HTTPException(status_code=400, detail=f"limit cannot exceed {MAX_BATCH} when scorecards=true")
+
+    data = await asyncio.to_thread(_tournament_or_400, tournament_id)
+    matches = list(data.get("matches") or [])
+    total = len(matches)
+    window = matches[offset:]
+    if limit:
+        window = window[:limit]
+    if scorecards and len(window) > MAX_BATCH:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"This page has {len(window)} matches, above the scorecard limit of {MAX_BATCH}. "
+                f"Pass limit<={MAX_BATCH} and offset, or omit scorecards to get every match summary."
+            ),
+        )
+    if scorecards:
+        window = await _attach_scorecards(window)
+    data["total_matches"] = total
+    data["offset"] = offset
+    data["limit"] = limit
+    data["returned"] = len(window)
+    data["scorecards"] = scorecards
+    data["matches"] = window
+    return data
+
+
+@api_router.get("/cricheroes/tournament/{tournament_id}/csv")
+async def cricheroes_tournament_csv(tournament_id: str, _auth: None = Depends(require_api_token)):
+    data = await asyncio.to_thread(_tournament_or_400, tournament_id)
+    csv_text = tournament_matches_to_csv(data)
+    safe_title = "".join(
+        c if c.isalnum() or c in "-_ " else "_" for c in (data.get("tournament_name") or "tournament")
+    )[:80].strip() or "tournament"
+    return PlainTextResponse(
+        csv_text,
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{safe_title}-matches.csv"'},
+    )
 
 
 @api_router.get("/cricheroes/{match_id}")
