@@ -7,17 +7,10 @@ import re
 from typing import Optional
 from urllib.parse import urlparse
 
-import requests as _requests
 from bs4 import BeautifulSoup
 from curl_cffi import requests as cc_requests
 
-from config import (
-    brightdata_proxy_url,
-    CRICHEROES_API_BASE,
-    CRICHEROES_API_KEY,
-    CRICHEROES_UDID,
-    CRICHEROES_UA,
-)
+from cricheroes_client import CricHeroesError, cricheroes_get
 
 
 class ScrapeError(Exception):
@@ -82,6 +75,31 @@ def _cricheroes_match_id(url: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
+def _load_scorecard_payload(match_id: str, *, require_proxy: bool) -> dict:
+    try:
+        payload = cricheroes_get(
+            f"/scorecard/get-scorecard/{match_id}",
+            require_proxy=require_proxy,
+        )
+    except CricHeroesError as e:
+        if e.cloudflare:
+            raise CloudflareBlocked(str(e)) from e
+        raise ScrapeError(str(e)) from e
+    if not payload.get("status"):
+        err = (payload.get("error") or {}).get("message") or "Unknown error"
+        raise ScrapeError(f"CricHeroes API error: {err}")
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise ScrapeError("CricHeroes scorecard response had no data.")
+    return data
+
+
+def fetch_cricheroes_scorecard(match_id: str, url: str = "") -> dict:
+    """Normalized scorecard for a match id. Uses the proxy when it is configured."""
+    page = url or f"https://cricheroes.com/scorecard/{match_id}/individual/match/live"
+    return parse_cricheroes_scorecard(_load_scorecard_payload(match_id, require_proxy=False), page)
+
+
 def _scrape_cricheroes(url: str) -> dict:
     match_id = _cricheroes_match_id(url)
     if not match_id:
@@ -89,47 +107,15 @@ def _scrape_cricheroes(url: str) -> dict:
             "Could not extract the match ID from that CricHeroes URL. "
             "It should look like https://cricheroes.com/scorecard/<match_id>/..."
         )
+    # Scorecard-by-URL keeps the original contract: a missing proxy is an error,
+    # because the production hosts are Cloudflare-blocked without it.
+    return parse_cricheroes_scorecard(
+        _load_scorecard_payload(match_id, require_proxy=True),
+        url,
+    )
 
-    proxy = brightdata_proxy_url()
-    if not proxy:
-        raise ScrapeError(
-            "CricHeroes is Cloudflare-protected. A Bright Data residential proxy is required. "
-            "Please configure BRIGHTDATA_PROXY_USER and BRIGHTDATA_PROXY_PASS on the server."
-        )
 
-    api_url = f"{CRICHEROES_API_BASE}/scorecard/get-scorecard/{match_id}"
-    headers = {
-        "User-Agent": CRICHEROES_UA,
-        "Accept": "application/json, text/plain, */*",
-        "Origin": "https://cricheroes.com",
-        "Referer": "https://cricheroes.com/",
-        "api-key": CRICHEROES_API_KEY,
-        "udid": CRICHEROES_UDID,
-        "device-type": "Chrome: 128.0.0.0",
-    }
-    try:
-        r = _requests.get(
-            api_url,
-            headers=headers,
-            proxies={"http": proxy, "https": proxy},
-            verify=False,
-            timeout=90,
-        )
-    except Exception as e:
-        raise ScrapeError(f"Failed to reach CricHeroes via proxy: {e}")
-
-    if r.status_code != 200:
-        raise ScrapeError(f"CricHeroes API returned HTTP {r.status_code}.")
-    try:
-        payload = r.json()
-    except ValueError:
-        raise ScrapeError("CricHeroes API returned invalid JSON.")
-    if not payload.get("status"):
-        err = (payload.get("error") or {}).get("message") or "Unknown error"
-        raise ScrapeError(f"CricHeroes API error: {err}")
-
-    d = payload["data"]
-
+def parse_cricheroes_scorecard(d: dict, url: str) -> dict:
     # Match meta
     team_a = d.get("team_a") or {}
     team_b = d.get("team_b") or {}

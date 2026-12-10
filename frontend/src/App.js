@@ -130,6 +130,92 @@ const DocsPage = () => {
   -o scorecard.csv` },
   ];
 
+  const matchCenterSnippets = [
+    { label: "1. Tournament match center → JSON (GET)", body:
+`curl "${base}/api/matchcenter/1822013" \\
+  -H "Authorization: Bearer YOUR_TOKEN"` },
+    { label: "2. Live scorecards only, or summary without cards", body:
+`# full scorecards (default) — completed cards are cached, live cards refresh
+curl "${base}/api/matchcenter/1822013?include_scorecards=all" \\
+  -H "Authorization: Bearer YOUR_TOKEN"
+
+# only matches that are in progress
+curl "${base}/api/matchcenter/1822013?include_scorecards=live" \\
+  -H "Authorization: Bearer YOUR_TOKEN"
+
+# table, leaderboard and match list, no innings cards
+curl "${base}/api/matchcenter/1822013?include_scorecards=none" \\
+  -H "Authorization: Bearer YOUR_TOKEN"` },
+    { label: "3. Response shape", body:
+`{
+  "meta": {
+    "refreshed_at": "2026-01-24T12:00:00+00:00",
+    "refresh_interval_seconds": 300,
+    "next_refresh_at": "2026-01-24T12:05:00+00:00",
+    "poll_every_seconds": 300,
+    "cache_hit": false,
+    "include_scorecards": "all"
+  },
+  "tournament": {
+    "id": "1822013", "name": "API", "city": "Jorhat",
+    "from_date": "2026-01-21T18:30:00.000Z",
+    "to_date": "2026-01-24T18:29:59.000Z",
+    "ball_type": "TENNIS", "logo": "https://…", "cover": "https://…"
+  },
+  "stats": {
+    "teams": 3,
+    "matches": { "total": 4, "live": 0, "upcoming": 0, "completed": 4, "abandoned": 0 },
+    "most_runs": { "name": "Jadab Chandra Nayak", "runs": 78, "strike_rate": 251.61 },
+    "most_wickets": { "name": "Rintu", "wickets": 6, "economy": 4.83 }
+  },
+  "leaderboard": { "batting": [], "bowling": [], "fielding": [] },
+  "points_table": [
+    { "group": "League Matches", "round": "League Matches",
+      "teams": [
+        { "position": 1, "team_name": "Pharma strikers", "played": 2,
+          "won": 2, "lost": 0, "points": 4, "net_rr": 2.942 }
+      ] }
+  ],
+  "teams": [
+    { "team_id": "12176931", "name": "Pharma strikers",
+      "players": [ { "player_id": "28030710", "name": "Jadab Chandra Nayak" } ] }
+  ],
+  "matches": [
+    {
+      "match_id": "21901320", "status": "completed", "round": "Final",
+      "result": "Pharma strikers won by 32 runs",
+      "team_a": { "name": "Pharma strikers", "score": "90/4", "overs": "6.0" },
+      "team_b": { "name": "Ayush pharma", "score": "58/3", "overs": "6.0" },
+      "scorecard": { "match_title": "Pharma strikers vs Ayush pharma", "innings": [] }
+    }
+  ]
+}` },
+  ];
+
+  const matchCenterLovable = `// Lovable / Supabase — poll the match center every 5 minutes.
+// Env: CRICHEROES_API_TOKEN. Do not put the token in the browser bundle.
+const TOKEN = Deno.env.get("CRICHEROES_API_TOKEN")!;
+const API = "${base}";
+
+export async function loadMatchCenter(tournamentId: string) {
+  const r = await fetch(\`\${API}/api/matchcenter/\${tournamentId}\`, {
+    headers: { Authorization: \`Bearer \${TOKEN}\` },
+  });
+  if (!r.ok) throw new Error(await r.text());
+  const center = await r.json();
+
+  // center.tournament        name, dates, city, logo, cover
+  // center.stats             live / completed counts, most runs, most wickets
+  // center.points_table      groups → teams, points, net run rate
+  // center.leaderboard       batting, bowling, fielding
+  // center.teams             squads
+  // center.matches           list; matches[].scorecard is the full card
+  // center.matches[].status  "live" | "upcoming" | "completed" | "abandoned"
+
+  const waitMs = (center.meta?.poll_every_seconds ?? 300) * 1000;
+  return { center, waitMs };
+}`;
+
   const lovable = `// Supabase Edge Function: import-matches
 // Env: CRICHEROES_API_TOKEN (do NOT expose in frontend bundle)
 const TOKEN = Deno.env.get("CRICHEROES_API_TOKEN")!;
@@ -186,7 +272,7 @@ export async function importMatches(matchIds: string[]) {
   if (ytbRows.length)     await supabase.from("yet_to_bat").insert(ytbRows);
 }`;
 
-  const active = tab === "json" ? jsonSnippets : csvSnippets;
+  const active = tab === "json" ? jsonSnippets : tab === "csv" ? csvSnippets : matchCenterSnippets;
 
   return (
     <div className="min-h-screen bg-white text-neutral-900 font-body">
@@ -198,7 +284,8 @@ export async function importMatches(matchIds: string[]) {
         <h1 className="font-heading text-2xl sm:text-3xl font-bold tracking-tight">API Documentation</h1>
         <p className="mt-2 text-sm text-neutral-500 max-w-3xl">
           A pure API service — no interactive UI, no database on our side. Consumers (Lovable, n8n, Zapier, etc.) call these endpoints
-          and store the response in their own database.
+          and store the response in their own database. The Match Center endpoint takes one tournament id and returns the
+          tournament, stats, leaderboards, points table, squads, and every match with its full scorecard.
         </p>
       </header>
 
@@ -220,6 +307,7 @@ export async function importMatches(matchIds: string[]) {
             {[
               { k: "json", label: "JSON" },
               { k: "csv", label: "CSV" },
+              { k: "matchcenter", label: "Match Center" },
             ].map((t) => (
               <button
                 key={t.k}
@@ -235,7 +323,9 @@ export async function importMatches(matchIds: string[]) {
         <p className="text-sm text-neutral-600 mb-4 max-w-3xl">
           {tab === "json"
             ? "Nested JSON, ideal for storing in Supabase / Firebase / any DB. Batch endpoint scrapes up to 50 match ids in parallel."
-            : "Downloadable CSV with Content-Disposition: attachment. Best for spreadsheets and one-off downloads."}
+            : tab === "csv"
+            ? "Downloadable CSV with Content-Disposition: attachment. Best for spreadsheets and one-off downloads."
+            : "One tournament id returns the whole Match Center. The payload refreshes every 5 minutes; live scorecards are fetched again, finished scorecards are reused. Poll meta.poll_every_seconds."}
         </p>
 
         <div className="grid gap-4 md:grid-cols-2">
@@ -252,12 +342,22 @@ export async function importMatches(matchIds: string[]) {
           </>
         )}
 
+        {tab === "matchcenter" && (
+          <>
+            <div className="mt-10 mb-3 flex items-center gap-2">
+              <Terminal size={14} className="text-[#BE123C]"/>
+              <h2 className="font-heading font-semibold text-neutral-900">Lovable — poll the match center every 5 minutes</h2>
+            </div>
+            <Snippet label="load-match-center.ts" body={matchCenterLovable}/>
+          </>
+        )}
+
         <div className="mt-10 pt-6 border-t border-neutral-200">
           <h3 className="font-heading text-sm font-semibold text-neutral-900 mb-3">Errors</h3>
           <ul className="text-xs text-neutral-600 space-y-1 font-mono">
             <li><span className="text-neutral-400">401</span> — missing or invalid bearer token</li>
-            <li><span className="text-neutral-400">400</span> — malformed request (bad match_id, empty batch, batch &gt; 50)</li>
-            <li><span className="text-neutral-400">422</span> — the target site returned no data or a CricHeroes-side error</li>
+            <li><span className="text-neutral-400">400</span> — malformed request (bad match_id or tournament_id, bad include_scorecards, empty batch, batch &gt; 50)</li>
+            <li><span className="text-neutral-400">422</span> — the target site returned no data, the tournament was not found, or a CricHeroes-side error</li>
             <li><span className="text-neutral-400">500</span> — unexpected server error</li>
           </ul>
           <p className="mt-4 text-[11px] text-neutral-500 flex items-start gap-1.5">
