@@ -19,6 +19,12 @@ ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
 from scrapers import scrape, scorecard_to_csv, ScrapeError, CloudflareBlocked  # noqa: E402
+from matchcenter import (  # noqa: E402
+    SCORECARD_MODES,
+    MatchCenterError,
+    get_cached_match_center,
+    start_refresh_loop,
+)
 
 
 # ---------------- Auth ----------------
@@ -79,6 +85,7 @@ async def root():
             "any_url_csv_get": "GET /api/csv?url=...",
             "any_url_csv_post": "POST /api/csv  {url}",
             "batch": "POST /api/cricheroes/batch  {match_ids[] | urls[]}",
+            "matchcenter": "GET /api/matchcenter/{tournament_id}?include_scorecards=all|live|none",
         },
     }
 
@@ -225,9 +232,50 @@ async def batch(req: BatchRequest, _auth: None = Depends(require_api_token)):
     }
 
 
+# ---------------- Match center ----------------
+
+@api_router.get("/matchcenter/{tournament_id}")
+async def matchcenter(
+    tournament_id: str,
+    include_scorecards: str = "all",
+    refresh: bool = False,
+    _auth: None = Depends(require_api_token),
+):
+    """Full tournament match center for Lovable.
+
+    Poll every 5 minutes (see meta.poll_every_seconds). The server also
+    refreshes tournaments that have been requested, on that same cadence,
+    and only re-fetches scorecards for matches that are still live.
+    """
+    if not tournament_id.isdigit():
+        raise HTTPException(status_code=400, detail="tournament_id must be numeric")
+    mode = (include_scorecards or "all").strip().lower()
+    if mode not in SCORECARD_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail="include_scorecards must be one of: all, live, none",
+        )
+    try:
+        return await get_cached_match_center(
+            tournament_id,
+            include_scorecards=mode,
+            force=bool(refresh),
+        )
+    except MatchCenterError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    except Exception as e:
+        logger.exception("match center failed")
+        raise HTTPException(status_code=500, detail=f"Unexpected error: {e}")
+
+
 # ---------------- App setup ----------------
 
 app.include_router(api_router)
+
+
+@app.on_event("startup")
+async def _start_matchcenter_refresh():
+    start_refresh_loop()
 
 app.add_middleware(
     CORSMiddleware,
