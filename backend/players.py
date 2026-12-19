@@ -285,14 +285,19 @@ def fetch_player(player_id: str, *, client: Optional[Client] = None, store: bool
     """Fetch one player, leather-ball stats only, and store the result."""
     player_id = parse_player_id(player_id)
     client = client or _default_client
-    profile_data = _get(
-        client,
-        f"/player/get-player-profile-info-web/{player_id}",
-        "Player profile",
-    )
-    short = _get(client, _stats_path(player_id, "1"), "Limited-overs leather stats")
-    other = _get(client, _stats_path(player_id, "2"), "Multi-day leather stats")
-    leather = _get(client, _stats_path(player_id), "Leather-ball stats")
+    # Four upstream calls. Run them together so a cold fetch finishes in about
+    # one proxy round trip instead of four in a row.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        profile_f = pool.submit(
+            _get, client, f"/player/get-player-profile-info-web/{player_id}", "Player profile"
+        )
+        short_f = pool.submit(_get, client, _stats_path(player_id, "1"), "Limited-overs leather stats")
+        other_f = pool.submit(_get, client, _stats_path(player_id, "2"), "Multi-day leather stats")
+        leather_f = pool.submit(_get, client, _stats_path(player_id), "Leather-ball stats")
+        profile_data = profile_f.result()
+        short = short_f.result()
+        other = other_f.result()
+        leather = leather_f.result()
 
     fetched_at = datetime.now(timezone.utc).isoformat()
     payload = {
@@ -317,12 +322,39 @@ def fetch_player(player_id: str, *, client: Optional[Client] = None, store: bool
     return payload
 
 
+def _fresh_disk_payload(player_id: str) -> Optional[dict]:
+    """The other API worker cannot see this process's memory cache. The JSON file can."""
+    path = store_dir() / f"{player_id}.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        return None
+    try:
+        fetched = datetime.fromisoformat(str(payload.get("fetched_at") or ""))
+    except ValueError:
+        return None
+    if fetched.tzinfo is None:
+        fetched = fetched.replace(tzinfo=timezone.utc)
+    age = (datetime.now(timezone.utc) - fetched).total_seconds()
+    if age < 0 or age >= cache_seconds():
+        return None
+    return payload
+
+
 def get_player(player_id: str, *, client: Optional[Client] = None, refresh: bool = False) -> dict:
     player_id = parse_player_id(player_id)
     if not refresh:
         cached = _memory.get(player_id)
         if cached and (time.monotonic() - cached[0]) < cache_seconds():
             stored = dict(cached[1])
+            stored["cache_hit"] = True
+            return stored
+        disk = _fresh_disk_payload(player_id)
+        if disk:
+            _memory[player_id] = (time.monotonic(), disk)
+            stored = dict(disk)
             stored["cache_hit"] = True
             return stored
     payload = fetch_player(player_id, client=client, store=True)

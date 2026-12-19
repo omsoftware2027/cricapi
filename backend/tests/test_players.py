@@ -186,6 +186,22 @@ def test_second_call_uses_the_stored_cache():
     assert calls["n"] > used
 
 
+def test_disk_cache_is_shared_after_memory_is_cleared():
+    calls = {"n": 0}
+
+    def counting(path):
+        calls["n"] += 1
+        return client(path)
+
+    get_player("2540867", client=counting)
+    used = calls["n"]
+    clear_player_store()
+    second = get_player("2540867", client=counting)
+    assert second["cache_hit"] is True
+    assert second["short_game"]["batting"]["runs"] == 1876
+    assert calls["n"] == used
+
+
 def test_batch_accepts_ids_and_urls_and_keeps_failures():
     result = fetch_players(
         [
