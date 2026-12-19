@@ -25,6 +25,7 @@ from matchcenter import (  # noqa: E402
     get_cached_match_center,
     start_refresh_loop,
 )
+from players import PlayerError, fetch_players, get_player  # noqa: E402
 
 
 # ---------------- Auth ----------------
@@ -69,6 +70,11 @@ class BatchRequest(BaseModel):
     urls: Optional[List[str]] = None
 
 
+class PlayerBatchRequest(BaseModel):
+    player_ids: List[str] = []
+    urls: Optional[List[str]] = None
+
+
 # ---------------- Health ----------------
 
 @api_router.get("/")
@@ -86,6 +92,8 @@ async def root():
             "any_url_csv_post": "POST /api/csv  {url}",
             "batch": "POST /api/cricheroes/batch  {match_ids[] | urls[]}",
             "matchcenter": "GET /api/matchcenter/{tournament_id}?include_scorecards=all|live|none",
+            "player": "GET /api/players/{player_id}",
+            "players": "POST /api/players/batch  {player_ids[] | urls[]}",
         },
     }
 
@@ -265,6 +273,41 @@ async def matchcenter(
         raise HTTPException(status_code=e.status_code, detail=str(e))
     except Exception as e:
         logger.exception("match center failed")
+        raise HTTPException(status_code=500, detail=f"Unexpected error: {e}")
+
+
+# ---------------- Player profiles ----------------
+
+@api_router.get("/players/{player_id}")
+async def player_profile(
+    player_id: str,
+    refresh: bool = False,
+    _auth: None = Depends(require_api_token),
+):
+    """Leather-ball profile and stats for one CricHeroes player id."""
+    try:
+        return await asyncio.to_thread(get_player, player_id, refresh=refresh)
+    except PlayerError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    except Exception as e:
+        logger.exception("player profile failed")
+        raise HTTPException(status_code=500, detail=f"Unexpected error: {e}")
+
+
+@api_router.post("/players/batch")
+async def player_batch(
+    req: PlayerBatchRequest,
+    refresh: bool = False,
+    _auth: None = Depends(require_api_token),
+):
+    """Leather-ball profiles for several player ids or profile URLs. Each success is stored."""
+    values = [str(v) for v in (req.player_ids or [])] + [str(v) for v in (req.urls or [])]
+    try:
+        return await asyncio.to_thread(fetch_players, values, refresh=refresh)
+    except PlayerError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    except Exception as e:
+        logger.exception("player batch failed")
         raise HTTPException(status_code=500, detail=f"Unexpected error: {e}")
 
 
