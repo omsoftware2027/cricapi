@@ -125,14 +125,20 @@ def _cricheroes_api_get(path: str) -> dict:
     attempts.append({})
 
     last_error: Optional[Exception] = None
+    proxy_error = ""
     for extra in attempts:
+        via_proxy = bool(extra.get("proxies"))
         try:
             r = _requests.get(api_url, headers=headers, timeout=90, **extra)
         except Exception as e:
             last_error = e
+            if via_proxy:
+                proxy_error = str(e)
             continue
         if r.status_code != 200:
             last_error = ScrapeError(f"CricHeroes API returned HTTP {r.status_code}.")
+            if via_proxy:
+                proxy_error = f"proxy returned HTTP {r.status_code}"
             continue
         try:
             payload = r.json()
@@ -144,6 +150,10 @@ def _cricheroes_api_get(path: str) -> dict:
             continue
         return payload
 
+    if proxy and "407" in proxy_error and "suspended" in proxy_error.lower():
+        raise ScrapeError(
+            "The Bright Data proxy account is suspended, and CricHeroes blocks this server without it."
+        )
     if isinstance(last_error, ScrapeError):
         raise last_error
     if not proxy:

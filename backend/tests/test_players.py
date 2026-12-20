@@ -202,6 +202,31 @@ def test_disk_cache_is_shared_after_memory_is_cleared():
     assert calls["n"] == used
 
 
+def test_stored_stats_are_returned_when_a_live_fetch_fails(_store):
+    get_player("2540867", client=client)
+    saved = json.loads((_store / "2540867.json").read_text())
+    saved["fetched_at"] = "2020-01-01T00:00:00+00:00"
+    (_store / "2540867.json").write_text(json.dumps(saved))
+    clear_player_store()
+
+    def blocked(path):
+        raise PlayerError("CricHeroes API returned HTTP 403.")
+
+    body = get_player("2540867", client=blocked)
+    assert body["ok"] is True
+    assert body["stale"] is True
+    assert body["short_game"]["batting"]["runs"] == 1876
+    assert body["profile"]["name"] == "Aarya Mone"
+
+
+def test_live_fetch_failure_without_a_stored_copy_still_raises():
+    def blocked(path):
+        raise PlayerError("CricHeroes API returned HTTP 403.")
+
+    with pytest.raises(PlayerError):
+        get_player("1467799", client=blocked)
+
+
 def test_batch_accepts_ids_and_urls_and_keeps_failures():
     result = fetch_players(
         [

@@ -322,8 +322,7 @@ def fetch_player(player_id: str, *, client: Optional[Client] = None, store: bool
     return payload
 
 
-def _fresh_disk_payload(player_id: str) -> Optional[dict]:
-    """The other API worker cannot see this process's memory cache. The JSON file can."""
+def _disk_payload(player_id: str) -> Optional[dict]:
     path = store_dir() / f"{player_id}.json"
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -331,16 +330,38 @@ def _fresh_disk_payload(player_id: str) -> Optional[dict]:
         return None
     if not isinstance(payload, dict) or not payload.get("ok"):
         return None
+    return payload
+
+
+def _payload_age_seconds(payload: dict) -> Optional[float]:
     try:
         fetched = datetime.fromisoformat(str(payload.get("fetched_at") or ""))
     except ValueError:
         return None
     if fetched.tzinfo is None:
         fetched = fetched.replace(tzinfo=timezone.utc)
-    age = (datetime.now(timezone.utc) - fetched).total_seconds()
-    if age < 0 or age >= cache_seconds():
+    return (datetime.now(timezone.utc) - fetched).total_seconds()
+
+
+def _fresh_disk_payload(player_id: str) -> Optional[dict]:
+    """The other API worker cannot see this process's memory cache. The JSON file can."""
+    payload = _disk_payload(player_id)
+    if not payload:
+        return None
+    age = _payload_age_seconds(payload)
+    if age is None or age < 0 or age >= cache_seconds():
         return None
     return payload
+
+
+def _stale_payload(player_id: str) -> Optional[dict]:
+    payload = _disk_payload(player_id)
+    if not payload:
+        return None
+    stored = dict(payload)
+    stored["cache_hit"] = True
+    stored["stale"] = True
+    return stored
 
 
 def get_player(player_id: str, *, client: Optional[Client] = None, refresh: bool = False) -> dict:
@@ -350,15 +371,25 @@ def get_player(player_id: str, *, client: Optional[Client] = None, refresh: bool
         if cached and (time.monotonic() - cached[0]) < cache_seconds():
             stored = dict(cached[1])
             stored["cache_hit"] = True
+            stored["stale"] = False
             return stored
         disk = _fresh_disk_payload(player_id)
         if disk:
             _memory[player_id] = (time.monotonic(), disk)
             stored = dict(disk)
             stored["cache_hit"] = True
+            stored["stale"] = False
             return stored
-    payload = fetch_player(player_id, client=client, store=True)
+    try:
+        payload = fetch_player(player_id, client=client, store=True)
+    except PlayerError:
+        stale = _stale_payload(player_id)
+        if stale:
+            logger.info("serving stored player %s after a live fetch failed", player_id)
+            return stale
+        raise
     payload["cache_hit"] = False
+    payload["stale"] = False
     return payload
 
 
