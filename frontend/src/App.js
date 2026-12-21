@@ -21,7 +21,7 @@ const CopyBtn = ({ text }) => {
 };
 
 const Snippet = ({ label, body }) => (
-  <div className="border border-neutral-200 rounded-sm bg-white">
+  <div className="min-w-0 border border-neutral-200 rounded-sm bg-white">
     <div className="flex items-center justify-between px-3 py-2 border-b border-neutral-200 bg-neutral-50/60">
       <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-500">{label}</span>
       <CopyBtn text={body}/>
@@ -214,7 +214,40 @@ export async function importMatches(matchIds: string[]) {
   if (ytbRows.length)     await supabase.from("yet_to_bat").insert(ytbRows);
 }`;
 
-  const active = tab === "json" ? jsonSnippets : csvSnippets;
+  const playerSnippets = [
+    { label: "1. One player → leather-ball stats (GET)", body:
+`curl "${base}/api/players/2540867" \\
+  -H "Authorization: Bearer YOUR_TOKEN"` },
+    { label: "2. Several players, ids or profile URLs (POST)", body:
+`curl -X POST "${base}/api/players/batch" \\
+  -H "Authorization: Bearer YOUR_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  -d '{"player_ids":["2540867"],"urls":["https://cricheroes.com/player-profile/2540867/aarya-mone/stats"]}'` },
+    { label: "3. Response shape", body:
+`{
+  "player_id": "2540867",
+  "ball_type": "LEATHER",
+  "stored": true,
+  "profile": {
+    "name": "Aarya Mone",
+    "city": "Pune",
+    "batting_style": "RHB",
+    "bowling_style": "Right-arm Off Break",
+    "playing_role": "Wicket-keeper batter"
+  },
+  "short_game": {
+    "label": "Limited overs",
+    "batting": { "matches": 88, "runs": 1876, "average": 28.6, "strike_rate": 84.35 },
+    "bowling": { "wickets": 36, "economy": 4.0, "best": "5/31" },
+    "fielding": { "catches": 31, "stumpings": 1 },
+    "captain": { "matches": 23, "win_percentage": 50 }
+  },
+  "other_leather": { "label": "Multi-day" },
+  "leather_ball": { "label": "All leather ball" }
+}` },
+  ];
+
+  const active = tab === "json" ? jsonSnippets : tab === "players" ? playerSnippets : csvSnippets;
 
   return (
     <div className="min-h-screen bg-white text-neutral-900 font-body">
@@ -226,11 +259,11 @@ export async function importMatches(matchIds: string[]) {
         <h1 className="font-heading text-2xl sm:text-3xl font-bold tracking-tight">API Documentation</h1>
         <p className="mt-2 text-sm text-neutral-500 max-w-3xl">
           A pure API service — no interactive UI, no database on our side. Consumers (Lovable, n8n, Zapier, etc.) call these endpoints
-          and store the response in their own database.
+          and store the response in their own database. Player stats are leather ball only, with limited overs first.
         </p>
       </header>
 
-      <section className="px-6 sm:px-10 py-8 max-w-6xl">
+      <section className="min-w-0 px-6 sm:px-10 py-8 max-w-6xl">
         <div className="mb-8 flex items-start gap-3 rounded-sm border border-amber-200 bg-amber-50 px-4 py-3">
           <ShieldAlert size={16} className="mt-0.5 text-amber-700 shrink-0"/>
           <div className="text-sm text-amber-900">
@@ -248,6 +281,7 @@ export async function importMatches(matchIds: string[]) {
             {[
               { k: "json", label: "JSON" },
               { k: "csv", label: "CSV" },
+              { k: "players", label: "Players" },
             ].map((t) => (
               <button
                 key={t.k}
@@ -263,10 +297,12 @@ export async function importMatches(matchIds: string[]) {
         <p className="text-sm text-neutral-600 mb-4 max-w-3xl">
           {tab === "json"
             ? "Nested JSON, ideal for storing in Supabase / Firebase / any DB. Pass a tournament id to scrape every match in that tournament, or batch up to 50 match ids."
+            : tab === "players"
+            ? "One or more CricHeroes player ids. Leather-ball stats only: limited overs first, then multi-day, then the all-leather total. Each successful fetch is stored."
             : "Downloadable CSV with Content-Disposition: attachment. Best for spreadsheets and one-off downloads."}
         </p>
 
-        <div className="grid gap-4 md:grid-cols-2">
+        <div className="grid min-w-0 gap-4 md:grid-cols-2">
           {active.map((s) => <Snippet key={s.label} label={s.label} body={s.body}/>)}
         </div>
 
@@ -284,7 +320,7 @@ export async function importMatches(matchIds: string[]) {
           <h3 className="font-heading text-sm font-semibold text-neutral-900 mb-3">Errors</h3>
           <ul className="text-xs text-neutral-600 space-y-1 font-mono">
             <li><span className="text-neutral-400">401</span> — missing or invalid bearer token</li>
-            <li><span className="text-neutral-400">400</span> — malformed request (bad match_id or tournament_id, empty batch, batch &gt; 50)</li>
+            <li><span className="text-neutral-400">400</span> — malformed request (bad match_id, tournament_id, or player id, empty batch, match batch &gt; 50, player batch &gt; 25)</li>
             <li><span className="text-neutral-400">422</span> — the target site returned no data or a CricHeroes-side error</li>
             <li><span className="text-neutral-400">500</span> — unexpected server error</li>
           </ul>

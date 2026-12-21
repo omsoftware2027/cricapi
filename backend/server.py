@@ -37,6 +37,7 @@ from fees import FeeError  # noqa: E402
 import fees as fee_store  # noqa: E402
 from rankings import RankError  # noqa: E402
 import rankings as ranking_store  # noqa: E402
+from players import PlayerError, fetch_players, get_player  # noqa: E402
 
 
 # ---------------- Auth ----------------
@@ -78,6 +79,11 @@ class ScrapeRequest(BaseModel):
 
 class BatchRequest(BaseModel):
     match_ids: List[str] = []
+    urls: Optional[List[str]] = None
+
+
+class PlayerBatchRequest(BaseModel):
+    player_ids: List[str] = []
     urls: Optional[List[str]] = None
 
 
@@ -256,6 +262,8 @@ async def root():
             "rankings_players": "GET /api/rankings/players?list=batting|bowling|wicketkeeper|overall&scope=30yca|team",
             "rankings_player": "GET /api/rankings/players/{player_id}",
             "rankings_teams": "GET /api/rankings/teams",
+            "player_stats": "GET /api/players/{player_id}",
+            "player_stats_batch": "POST /api/players/batch  {player_ids[] | urls[]}",
         },
     }
 
@@ -299,24 +307,24 @@ def _csv_response(data: dict) -> PlainTextResponse:
 
 @api_router.get("/csv")
 async def csv_get(url: str, _auth: None = Depends(require_api_token)):
-    return _csv_response(_scrape_or_400(url))
+    return _csv_response(await asyncio.to_thread(_scrape_or_400, url))
 
 
 @api_router.post("/csv")
 async def csv_post(req: ScrapeRequest, _auth: None = Depends(require_api_token)):
-    return _csv_response(_scrape_or_400((req.url or "").strip()))
+    return _csv_response(await asyncio.to_thread(_scrape_or_400, (req.url or "").strip()))
 
 
 # ---------------- JSON endpoints ----------------
 
 @api_router.get("/json")
 async def json_get(url: str, _auth: None = Depends(require_api_token)):
-    return _scrape_or_400(url)
+    return await asyncio.to_thread(_scrape_or_400, url)
 
 
 @api_router.post("/json")
 async def json_post(req: ScrapeRequest, _auth: None = Depends(require_api_token)):
-    return _scrape_or_400((req.url or "").strip())
+    return await asyncio.to_thread(_scrape_or_400, (req.url or "").strip())
 
 
 # ---------------- CricHeroes shortcuts ----------------
@@ -329,21 +337,22 @@ def _cricheroes_url(match_id: str) -> str:
 async def cricheroes_json(match_id: str, _auth: None = Depends(require_api_token)):
     if not match_id.isdigit():
         raise HTTPException(status_code=400, detail="match_id must be numeric")
-    return _scrape_or_400(_cricheroes_url(match_id))
+    return await asyncio.to_thread(_scrape_or_400, _cricheroes_url(match_id))
 
 
 @api_router.get("/cricheroes/{match_id}/csv")
 async def cricheroes_csv(match_id: str, _auth: None = Depends(require_api_token)):
     if not match_id.isdigit():
         raise HTTPException(status_code=400, detail="match_id must be numeric")
-    return _csv_response(_scrape_or_400(_cricheroes_url(match_id)))
+    return _csv_response(await asyncio.to_thread(_scrape_or_400, _cricheroes_url(match_id)))
 
 
-def _tournament_or_400(tournament_id: str, include_scorecards: bool, scorecard_limit: int) -> dict:
+async def _tournament_or_400(tournament_id: str, include_scorecards: bool, scorecard_limit: int) -> dict:
     if not str(tournament_id).isdigit():
         raise HTTPException(status_code=400, detail="tournament_id must be numeric")
     try:
-        return scrape_tournament(
+        return await asyncio.to_thread(
+            scrape_tournament,
             tournament_id,
             include_scorecards=include_scorecards,
             scorecard_limit=scorecard_limit,
@@ -365,7 +374,7 @@ async def cricheroes_player_tournaments(
     if not str(player_id).isdigit():
         raise HTTPException(status_code=400, detail="player_id must be numeric")
     try:
-        rows = tournaments_for_player(player_id, name)
+        rows = await asyncio.to_thread(tournaments_for_player, player_id, name)
     except ScrapeError as e:
         raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
@@ -380,7 +389,7 @@ async def cricheroes_organizer_json(organizer_id: str, _auth: None = Depends(req
     if not str(organizer_id).isdigit():
         raise HTTPException(status_code=400, detail="organizer_id must be numeric")
     try:
-        return list_organizer_tournaments(organizer_id)
+        return await asyncio.to_thread(list_organizer_tournaments, organizer_id)
     except ScrapeError as e:
         raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
@@ -398,7 +407,8 @@ async def cricheroes_organizer_import(
     if not str(organizer_id).isdigit():
         raise HTTPException(status_code=400, detail="organizer_id must be numeric")
     try:
-        return scrape_organizer(
+        return await asyncio.to_thread(
+            scrape_organizer,
             organizer_id,
             include_scorecards=req.include_scorecards,
             scorecard_limit=req.scorecard_limit,
@@ -416,7 +426,8 @@ async def cricheroes_organizer_import(
 async def cricheroes_tournaments_post(req: TournamentsQuery, _auth: None = Depends(require_api_token)):
     """Scrape several past tournaments. Career stats count only these tournaments."""
     try:
-        return scrape_tournaments(
+        return await asyncio.to_thread(
+            scrape_tournaments,
             req.tournament_ids,
             include_scorecards=req.include_scorecards,
             scorecard_limit=req.scorecard_limit,
@@ -434,7 +445,7 @@ async def cricheroes_player_json(player_id: str, _auth: None = Depends(require_a
     if not str(player_id).isdigit():
         raise HTTPException(status_code=400, detail="player_id must be numeric")
     try:
-        return scrape_player(player_id)
+        return await asyncio.to_thread(scrape_player, player_id)
     except ScrapeError as e:
         raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
@@ -450,7 +461,7 @@ async def cricheroes_tournament_json(
     _auth: None = Depends(require_api_token),
 ):
     """Every match in a CricHeroes tournament, plus teams, points table, and scorecards."""
-    return _tournament_or_400(tournament_id, include_scorecards, scorecard_limit)
+    return await _tournament_or_400(tournament_id, include_scorecards, scorecard_limit)
 
 
 @api_router.get("/cricheroes/tournament/{tournament_id}/csv")
@@ -460,12 +471,12 @@ async def cricheroes_tournament_csv(
     scorecard_limit: int = 100,
     _auth: None = Depends(require_api_token),
 ):
-    return _csv_response(_tournament_or_400(tournament_id, include_scorecards, scorecard_limit))
+    return _csv_response(await _tournament_or_400(tournament_id, include_scorecards, scorecard_limit))
 
 
 @api_router.post("/cricheroes/tournament")
 async def cricheroes_tournament_post(req: TournamentQuery, _auth: None = Depends(require_api_token)):
-    return _tournament_or_400(req.tournament_id, req.include_scorecards, req.scorecard_limit)
+    return await _tournament_or_400(req.tournament_id, req.include_scorecards, req.scorecard_limit)
 
 
 # ---------------- Admin fees and WhatsApp ----------------
@@ -855,6 +866,41 @@ async def batch(req: BatchRequest, _auth: None = Depends(require_api_token)):
         "failed": len(results) - successful,
         "results": results,
     }
+
+
+# ---------------- Player leather-ball stats ----------------
+
+@api_router.get("/players/{player_id}")
+async def player_profile(
+    player_id: str,
+    refresh: bool = False,
+    _auth: None = Depends(require_api_token),
+):
+    """Leather-ball profile and stats for one CricHeroes player id."""
+    try:
+        return await asyncio.to_thread(get_player, player_id, refresh=refresh)
+    except PlayerError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    except Exception as e:
+        logger.exception("player stats failed")
+        raise HTTPException(status_code=500, detail=f"Unexpected error: {e}")
+
+
+@api_router.post("/players/batch")
+async def player_batch(
+    req: PlayerBatchRequest,
+    refresh: bool = False,
+    _auth: None = Depends(require_api_token),
+):
+    """Leather-ball profiles for several player ids or profile URLs. Each success is stored."""
+    values = [str(v) for v in (req.player_ids or [])] + [str(v) for v in (req.urls or [])]
+    try:
+        return await asyncio.to_thread(fetch_players, values, refresh=refresh)
+    except PlayerError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    except Exception as e:
+        logger.exception("player stats batch failed")
+        raise HTTPException(status_code=500, detail=f"Unexpected error: {e}")
 
 
 # ---------------- App setup ----------------

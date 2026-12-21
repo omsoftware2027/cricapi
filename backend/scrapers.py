@@ -3,7 +3,11 @@ Cricket scorecard scrapers for multiple sites.
 Supports: Cricbuzz, ESPN Cricinfo, Cricheroes (via Bright Data residential proxy)
 """
 from __future__ import annotations
+import copy
+import os
 import re
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 from urllib.parse import urlparse
@@ -23,6 +27,25 @@ from config import (
 
 class ScrapeError(Exception):
     pass
+
+
+# Fixture refreshes run every few minutes. Keep the last full match list so the
+# next refresh can update recent matches without walking every team's history.
+_fixture_cache: dict[str, tuple[float, dict]] = {}
+_FIXTURE_CACHE_SECONDS_DEFAULT = 600
+
+
+def clear_tournament_cache() -> None:
+    _fixture_cache.clear()
+
+
+def _fixture_cache_seconds() -> int:
+    raw = os.environ.get("TOURNAMENT_CACHE_SECONDS", str(_FIXTURE_CACHE_SECONDS_DEFAULT))
+    try:
+        seconds = int(raw)
+    except (TypeError, ValueError):
+        return _FIXTURE_CACHE_SECONDS_DEFAULT
+    return max(0, seconds)
 
 
 class CloudflareBlocked(ScrapeError):
@@ -125,14 +148,20 @@ def _cricheroes_api_get(path: str) -> dict:
     attempts.append({})
 
     last_error: Optional[Exception] = None
+    proxy_error = ""
     for extra in attempts:
+        via_proxy = bool(extra.get("proxies"))
         try:
             r = _requests.get(api_url, headers=headers, timeout=90, **extra)
         except Exception as e:
             last_error = e
+            if via_proxy:
+                proxy_error = str(e)
             continue
         if r.status_code != 200:
             last_error = ScrapeError(f"CricHeroes API returned HTTP {r.status_code}.")
+            if via_proxy:
+                proxy_error = f"proxy returned HTTP {r.status_code}"
             continue
         try:
             payload = r.json()
@@ -144,6 +173,10 @@ def _cricheroes_api_get(path: str) -> dict:
             continue
         return payload
 
+    if proxy and "407" in proxy_error and "suspended" in proxy_error.lower():
+        raise ScrapeError(
+            "The Bright Data proxy account is suspended, and CricHeroes blocks this server without it."
+        )
     if isinstance(last_error, ScrapeError):
         raise last_error
     if not proxy:
@@ -415,21 +448,32 @@ def _page_is_before_tournament(matches: list, from_date: str) -> bool:
     return max(times) < from_date
 
 
-def _iter_team_matches(team_id: str, tournament_id: str, from_date: str, needed: int, found: dict):
+def _iter_team_matches(
+    team_id: str,
+    tournament_id: str,
+    from_date: str,
+    needed: int,
+    found: dict,
+    lock: threading.Lock,
+    *,
+    max_pages: int = _TEAM_MATCH_PAGE_CAP,
+):
     path = f"/team/get-team-match/{team_id}"
-    for _ in range(_TEAM_MATCH_PAGE_CAP):
-        if needed and len(found) >= needed:
-            return
+    for _ in range(max_pages):
+        with lock:
+            if needed and len(found) >= needed:
+                return
         payload = _cricheroes_api_get(path)
         if not payload.get("status"):
             return
         page_matches = [m for m in _as_list(payload.get("data")) if isinstance(m, dict)]
-        for raw in page_matches:
-            if str(raw.get("tournament_id") or "") != str(tournament_id):
-                continue
-            mid = str(raw.get("match_id") or "")
-            if mid and mid not in found:
-                found[mid] = _match_summary(raw)
+        with lock:
+            for raw in page_matches:
+                if str(raw.get("tournament_id") or "") != str(tournament_id):
+                    continue
+                mid = str(raw.get("match_id") or "")
+                if mid:
+                    found[mid] = _match_summary(raw)
         nxt = ""
         page = payload.get("page")
         if isinstance(page, dict):
@@ -439,30 +483,43 @@ def _iter_team_matches(team_id: str, tournament_id: str, from_date: str, needed:
         path = nxt if nxt.startswith("/") else "/" + nxt
 
 
-def _collect_tournament_matches(tournament_id: str, teams: list, from_date: str, match_count: int) -> dict:
-    found: dict = {}
+def _collect_tournament_matches(
+    tournament_id: str,
+    teams: list,
+    from_date: str,
+    match_count: int,
+    *,
+    max_pages: int = _TEAM_MATCH_PAGE_CAP,
+    seed: Optional[dict] = None,
+) -> dict:
+    found: dict = dict(seed or {})
+    lock = threading.Lock()
     team_ids = []
     for team in teams:
         tid = str(team.get("team_id") or "")
         if tid and tid not in team_ids:
             team_ids.append(tid)
 
-    def _one(team_id: str):
-        local: dict = {}
-        _iter_team_matches(team_id, tournament_id, from_date, match_count, local)
-        return local
-
-    # Walk teams together, then merge. A second pass is unnecessary: each
-    # worker filters to this tournament and we dedupe by match id.
+    # Walk teams together. Each worker stops once the tournament match count is
+    # already in hand, so later pages are not downloaded again.
     if team_ids:
         workers = min(4, len(team_ids))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_one, tid) for tid in team_ids]
+            futures = [
+                pool.submit(
+                    _iter_team_matches,
+                    tid,
+                    tournament_id,
+                    from_date,
+                    match_count,
+                    found,
+                    lock,
+                    max_pages=max_pages,
+                )
+                for tid in team_ids
+            ]
             for fut in as_completed(futures):
-                for mid, summary in fut.result().items():
-                    found.setdefault(mid, summary)
-                    if match_count and len(found) >= match_count:
-                        break
+                fut.result()
     return found
 
 
@@ -751,6 +808,19 @@ def scrape_tournament(
         limit = _DEFAULT_SCORECARD_LIMIT
     limit = max(0, min(limit, _MAX_SCORECARD_LIMIT))
 
+    cache_seconds = _fixture_cache_seconds()
+    cached = _fixture_cache.get(tournament_id) if not include_scorecards and cache_seconds else None
+    if cached and (time.monotonic() - cached[0]) < cache_seconds:
+        return copy.deepcopy(cached[1])
+    if cached:
+        try:
+            refreshed = _refresh_tournament_fixtures(tournament_id, cached[1])
+        except ScrapeError:
+            refreshed = None
+        if refreshed:
+            _fixture_cache[tournament_id] = (time.monotonic(), refreshed)
+            return copy.deepcopy(refreshed)
+
     detail_payload = _cricheroes_api_get(f"/tournament/get-tournament-detail/{tournament_id}")
     if not detail_payload.get("status") or not isinstance(detail_payload.get("data"), dict):
         raise ScrapeError(_api_error_message(detail_payload, "CricHeroes returned no tournament for that id."))
@@ -827,7 +897,7 @@ def scrape_tournament(
     _attach_tournament_stats(players, matches, tournament_id, tournament.get("name") or "")
 
     expected = tournament.get("match_count") or 0
-    return {
+    result = {
         "source": "cricheroes",
         "kind": "tournament",
         "url": tournament.get("share_url") or f"https://cricheroes.com/tournament/{tournament_id}",
@@ -843,6 +913,63 @@ def scrape_tournament(
         "scorecards_included": scorecards_included,
         "scorecard_failures": scorecard_failures,
         "scorecards_truncated": truncated,
+    }
+    if not include_scorecards and cache_seconds:
+        _fixture_cache[tournament_id] = (time.monotonic(), result)
+    return result
+
+
+def _refresh_tournament_fixtures(tournament_id: str, previous: dict) -> Optional[dict]:
+    """Update a cached fixture list from each team's latest match page only."""
+    detail_payload = _cricheroes_api_get(f"/tournament/get-tournament-detail/{tournament_id}")
+    if not detail_payload.get("status") or not isinstance(detail_payload.get("data"), dict):
+        raise ScrapeError(_api_error_message(detail_payload, "CricHeroes returned no tournament for that id."))
+    detail = detail_payload["data"]
+    tournament = _tournament_summary(detail)
+    tournament["tournament_id"] = tournament["tournament_id"] or tournament_id
+
+    teams_payload = _cricheroes_api_get(f"/tournament/get-tournament-teams/{tournament_id}")
+    raw_teams = _as_list(teams_payload.get("data")) if teams_payload.get("status") else []
+    if not raw_teams:
+        raw_teams = _as_list(detail.get("teams"))
+    teams = [_team_summary(t) for t in raw_teams if isinstance(t, dict) and t.get("team_id")]
+    previous_ids = {str(team.get("team_id") or "") for team in previous.get("teams") or []}
+    current_ids = {str(team.get("team_id") or "") for team in teams}
+    if previous_ids != current_ids:
+        return None
+
+    standing_payload = _cricheroes_api_get(f"/tournament/get-tournament-standing/{tournament_id}")
+    standings = _standing_rows(standing_payload) if standing_payload.get("status") else []
+
+    seed = {str(match.get("match_id")): match for match in previous.get("matches") or [] if match.get("match_id")}
+    found = _collect_tournament_matches(
+        tournament_id,
+        teams,
+        tournament.get("from_date") or "",
+        0,
+        max_pages=1,
+        seed=seed,
+    )
+    matches = sorted(found.values(), key=lambda m: (m.get("start_time") or "", int(m["match_id"] or 0)))
+    expected = tournament.get("match_count") or 0
+    if expected and len(matches) < expected:
+        return None
+    return {
+        "source": "cricheroes",
+        "kind": "tournament",
+        "url": tournament.get("share_url") or f"https://cricheroes.com/tournament/{tournament_id}",
+        "tournament_id": tournament_id,
+        "tournament": tournament,
+        "teams": teams,
+        "players": [],
+        "standings": standings,
+        "matches": matches,
+        "total_matches": len(matches),
+        "expected_matches": expected,
+        "incomplete": bool(expected and len(matches) < expected),
+        "scorecards_included": 0,
+        "scorecard_failures": 0,
+        "scorecards_truncated": False,
     }
 
 

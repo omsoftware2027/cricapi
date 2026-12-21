@@ -51,6 +51,7 @@ __pycache__/
 *pyc*
 venv/
 .venv/
+backend/data/players/
 
 # Development tools
 chainlit.md

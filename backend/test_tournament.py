@@ -172,9 +172,14 @@ def _route(path):
 
 @pytest.fixture
 def api(monkeypatch):
+    monkeypatch.setenv("TOURNAMENT_CACHE_SECONDS", "0")
+    scrapers.clear_tournament_cache()
+
     def fake_get(path):
         return _route(path)
     monkeypatch.setattr(scrapers, "_cricheroes_api_get", fake_get)
+    yield
+    scrapers.clear_tournament_cache()
 
 
 def test_tournament_dedupes_matches_and_skips_other_tournaments(api):
@@ -274,6 +279,30 @@ def test_missing_tournament(api, monkeypatch):
     monkeypatch.setattr(scrapers, "_cricheroes_api_get", lambda path: {"status": False, "error": {"message": "Error in getting data."}})
     with pytest.raises(ScrapeError, match="Error in getting data"):
         scrape_tournament("404")
+
+
+def test_fixture_refresh_reuses_the_cached_match_list(api, monkeypatch):
+    monkeypatch.setenv("TOURNAMENT_CACHE_SECONDS", "600")
+    calls = {"n": 0}
+
+    def counting(path):
+        calls["n"] += 1
+        return _route(path)
+
+    monkeypatch.setattr(scrapers, "_cricheroes_api_get", counting)
+    first = scrape_tournament("1", include_scorecards=False)
+    used = calls["n"]
+    second = scrape_tournament("1", include_scorecards=False)
+    assert first["total_matches"] == 2
+    assert second["total_matches"] == 2
+    assert calls["n"] == used
+
+    scrapers._fixture_cache["1"] = (0, first)
+    refreshed = scrape_tournament("1", include_scorecards=False)
+    assert refreshed["total_matches"] == 2
+    assert calls["n"] > used
+    # The refresh reads each team's latest page and does not walk page 2 again.
+    assert calls["n"] - used <= 5
 
 
 def test_tournament_url_dispatches(api):
