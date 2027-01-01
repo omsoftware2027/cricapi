@@ -876,7 +876,7 @@ async def player_profile(
     refresh: bool = False,
     _auth: None = Depends(require_api_token),
 ):
-    """Leather-ball profile and stats for one CricHeroes player id."""
+    """Leather-ball profile, career stats, and recent form from 01/03/2025 to 01/01/2027."""
     try:
         return await asyncio.to_thread(get_player, player_id, refresh=refresh)
     except PlayerError as e:
@@ -892,7 +892,7 @@ async def player_batch(
     refresh: bool = False,
     _auth: None = Depends(require_api_token),
 ):
-    """Leather-ball profiles for several player ids or profile URLs. Each success is stored."""
+    """Leather-ball profiles, career stats, and recent form for several players. Each success is stored."""
     values = [str(v) for v in (req.player_ids or [])] + [str(v) for v in (req.urls or [])]
     try:
         return await asyncio.to_thread(fetch_players, values, refresh=refresh)

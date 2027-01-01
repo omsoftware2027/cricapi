@@ -57,6 +57,9 @@ def store_dir() -> Path:
 
 def clear_player_store() -> None:
     _memory.clear()
+    from recent import clear_recent_store
+
+    clear_recent_store()
 
 
 def parse_player_id(value: str) -> str:
@@ -365,32 +368,39 @@ def _stale_payload(player_id: str) -> Optional[dict]:
 
 
 def get_player(player_id: str, *, client: Optional[Client] = None, refresh: bool = False) -> dict:
+    from recent import attach_recent
+
     player_id = parse_player_id(player_id)
+    client = client or _default_client
+    payload = None
     if not refresh:
         cached = _memory.get(player_id)
         if cached and (time.monotonic() - cached[0]) < cache_seconds():
-            stored = dict(cached[1])
-            stored["cache_hit"] = True
-            stored["stale"] = False
-            return stored
-        disk = _fresh_disk_payload(player_id)
-        if disk:
-            _memory[player_id] = (time.monotonic(), disk)
-            stored = dict(disk)
-            stored["cache_hit"] = True
-            stored["stale"] = False
-            return stored
-    try:
-        payload = fetch_player(player_id, client=client, store=True)
-    except PlayerError:
-        stale = _stale_payload(player_id)
-        if stale:
-            logger.info("serving stored player %s after a live fetch failed", player_id)
-            return stale
-        raise
-    payload["cache_hit"] = False
-    payload["stale"] = False
-    return payload
+            payload = dict(cached[1])
+            payload["cache_hit"] = True
+            payload["stale"] = False
+        else:
+            disk = _fresh_disk_payload(player_id)
+            if disk:
+                _memory[player_id] = (time.monotonic(), disk)
+                payload = dict(disk)
+                payload["cache_hit"] = True
+                payload["stale"] = False
+    if payload is None:
+        try:
+            payload = fetch_player(player_id, client=client, store=True)
+        except PlayerError:
+            stale = _stale_payload(player_id)
+            if stale:
+                logger.info("serving stored player %s after a live fetch failed", player_id)
+                payload = stale
+            else:
+                raise
+        else:
+            payload["cache_hit"] = False
+            payload["stale"] = False
+    # Career stats stay on the payload. Recent leather form is attached beside them.
+    return attach_recent(payload, client=client, refresh=refresh)
 
 
 def fetch_players(values: list, *, client: Optional[Client] = None, refresh: bool = False) -> dict:

@@ -118,6 +118,8 @@ def client(path: str) -> dict:
         return _stats(67, 2510, 83, None)
     if "get-player-statistic/2540867" in path and "ballType=LEATHER" in path and "matchInning" not in path:
         return _stats(155, 4386, 119, 23)
+    if "get-player-match/2540867" in path:
+        return {"status": True, "data": [], "page": {}}
     raise AssertionError(path)
 
 
@@ -180,6 +182,8 @@ def test_second_call_uses_the_stored_cache():
     second = get_player("2540867", client=counting)
     assert first["cache_hit"] is False
     assert second["cache_hit"] is True
+    assert first["recent_leather"]["ok"] is True
+    assert second["recent_leather"]["cache_hit"] is True
     assert calls["n"] == used
     refreshed = get_player("2540867", client=counting, refresh=True)
     assert refreshed["cache_hit"] is False
@@ -199,6 +203,7 @@ def test_disk_cache_is_shared_after_memory_is_cleared():
     second = get_player("2540867", client=counting)
     assert second["cache_hit"] is True
     assert second["short_game"]["batting"]["runs"] == 1876
+    assert second["recent_leather"]["cache_hit"] is True
     assert calls["n"] == used
 
 
@@ -245,6 +250,134 @@ def test_batch_accepts_ids_and_urls_and_keeps_failures():
     assert by_id["2540867"]["short_game"]["batting"]["runs"] == 1876
     assert by_id["1"]["ok"] is False
     assert "not-a-player" in by_id
+
+
+def _scorecard(match_id, captain_id, winner_runs, wickets, dismissal):
+    return {
+        "status": True,
+        "data": {
+            "match_id": match_id,
+            "team_a": {
+                "id": 10,
+                "captain_info": {"player_id": captain_id},
+                "scorecard": [
+                    {
+                        "batting": [
+                            {
+                                "player_id": 2540867,
+                                "runs": winner_runs,
+                                "balls": 40,
+                                "4s": 4,
+                                "6s": 1,
+                                "how_to_out": "not out",
+                            },
+                            {
+                                "player_id": 99,
+                                "runs": 12,
+                                "balls": 10,
+                                "4s": 1,
+                                "6s": 0,
+                                "how_to_out": dismissal,
+                            },
+                        ],
+                        "bowling": [],
+                    }
+                ],
+            },
+            "team_b": {
+                "id": 20,
+                "captain_info": {"player_id": 77},
+                "scorecard": [
+                    {
+                        "batting": [],
+                        "bowling": [
+                            {
+                                "player_id": 2540867,
+                                "overs": "4.0",
+                                "maidens": 0,
+                                "runs": 22,
+                                "wickets": wickets,
+                                "wide": 1,
+                                "noball": 0,
+                                "0s": 10,
+                                "4s": 2,
+                                "6s": 0,
+                            }
+                        ],
+                    }
+                ],
+            },
+        },
+    }
+
+
+def test_recent_leather_uses_the_two_year_window_and_keeps_career_stats():
+    calls = []
+
+    def recent_client(path):
+        calls.append(path)
+        if "get-player-match/2540867" in path and "datetime=" not in path:
+            return {
+                "status": True,
+                "data": [
+                    {
+                        "match_id": 1,
+                        "ball_type": "LEATHER",
+                        "match_start_time": "2026-06-01T04:00:00.000Z",
+                        "winning_team_id": 10,
+                        "status": "past",
+                    },
+                    {
+                        "match_id": 2,
+                        "ball_type": "TENNIS",
+                        "match_start_time": "2026-05-01T04:00:00.000Z",
+                        "winning_team_id": 10,
+                        "status": "past",
+                    },
+                ],
+                "page": {"next": "/player/get-player-match/2540867?pagesize=50&pageno=2&datetime=1"},
+            }
+        if "get-player-match/2540867" in path and "datetime=1" in path:
+            return {
+                "status": True,
+                "data": [
+                    {
+                        "match_id": 3,
+                        "ball_type": "LEATHER",
+                        "match_start_time": "2025-02-28T10:00:00.000Z",
+                        "winning_team_id": 20,
+                        "status": "past",
+                    }
+                ],
+                "page": {},
+            }
+        if "get-scorecard/1" in path:
+            return _scorecard(1, 2540867, 52, 2, "c Aarya Mone b Someone")
+        if "get-scorecard/3" in path:
+            raise AssertionError("match before 01/03/2025 should not be fetched")
+        return client(path)
+
+    body = get_player("2540867", client=recent_client, refresh=True)
+    recent = body["recent_leather"]
+    assert body["leather_ball"]["batting"]["runs"] == 4386
+    assert body["short_game"]["batting"]["runs"] == 1876
+    assert recent["ok"] is True
+    assert recent["from"] == "2025-03-01"
+    assert recent["to"] == "2027-01-01"
+    assert recent["batting"]["matches"] == 1
+    assert recent["batting"]["runs"] == 52
+    assert recent["batting"]["highest"]["display"] == "52*"
+    assert recent["bowling"]["wickets"] == 2
+    assert recent["bowling"]["overs"] == "4.0"
+    assert recent["fielding"]["catches"] == 1
+    assert recent["captain"]["matches"] == 1
+    assert recent["captain"]["won"] == 1
+    assert recent["headline"]["captain_wins"] == 1
+    assert any("datetime=1" in path for path in calls)
+    assert not any("get-scorecard/2" in path or "get-scorecard/3" in path for path in calls)
+    dumped = json.dumps(body)
+    assert "1999-01-01" not in dumped
+    assert "dob" not in dumped
 
 
 def test_http_contract(monkeypatch):
