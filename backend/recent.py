@@ -198,7 +198,17 @@ def _scorecard(match_id, client: Client, status: str = "") -> dict:
         max_age = SCORECARD_CACHE_SECONDS if _text(status).lower() == "past" else 300
         if age is not None and 0 <= age < max_age:
             return cached["data"]
-    payload = _client_payload(client, f"/scorecard/get-scorecard/{match_id}", "Scorecard")
+    last_error = None
+    payload = None
+    for attempt in range(3):
+        try:
+            payload = _client_payload(client, f"/scorecard/get-scorecard/{match_id}", "Scorecard")
+            break
+        except Exception as e:
+            last_error = e
+            time.sleep(0.4 * (attempt + 1))
+    if payload is None:
+        raise last_error
     data = payload.get("data")
     if not isinstance(data, dict):
         from players import PlayerError
@@ -508,8 +518,13 @@ def attach_recent(payload: dict, *, client: Client, refresh: bool = False) -> di
             payload["recent_leather"] = cached
             return payload
     try:
-        payload["recent_leather"] = fetch_recent(player_id, player_name, client)
+        try:
+            payload["recent_leather"] = fetch_recent(player_id, player_name, client)
+        except PlayerError:
+            time.sleep(0.6)
+            payload["recent_leather"] = fetch_recent(player_id, player_name, client)
     except PlayerError as e:
+        logger.info("recent stats failed for %s: %s", player_id, e)
         stale = _stale_recent(player_id)
         if stale:
             logger.info("serving stored recent stats for %s after a live fetch failed", player_id)
