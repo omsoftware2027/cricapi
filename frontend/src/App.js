@@ -243,7 +243,15 @@ export async function importMatches(matchIds: string[]) {
     "captain": { "matches": 23, "win_percentage": 50 }
   },
   "other_leather": { "label": "Multi-day" },
-  "leather_ball": { "label": "All leather ball" }
+  "leather_ball": { "label": "All leather ball" },
+  "recent_leather": {
+    "label": "Leather ball, 01/03/2025 to 01/01/2027",
+    "from": "2025-03-01",
+    "to": "2027-01-01",
+    "batting": { "matches": 69, "runs": 2605, "average": 40.08 },
+    "bowling": { "wickets": 44, "economy": 6.1 },
+    "captain": { "matches": 8, "won": 4, "win_percentage": 50 }
+  }
 }` },
   ];
 
