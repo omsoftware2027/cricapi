@@ -266,6 +266,7 @@ async def root():
             "player_stats_batch": "POST /api/players/batch  {player_ids[] | urls[]}",
             "player_fetch_log": "GET /api/players/log",
             "player_fetch_log_page": "GET /players/log",
+            "player_fetch_log_review": "GET /api/players/review",
         },
     }
 
@@ -871,6 +872,14 @@ async def batch(req: BatchRequest, _auth: None = Depends(require_api_token)):
 
 
 # ---------------- Player leather-ball stats ----------------
+
+@api_router.get("/players/review", response_class=HTMLResponse)
+async def player_fetch_log_review():
+    """Public review page. The record list itself still requires the API token."""
+    from fetch_log import REVIEW_PAGE
+
+    return HTMLResponse(REVIEW_PAGE)
+
 
 @api_router.get("/players/log")
 async def player_fetch_log(

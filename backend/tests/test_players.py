@@ -441,6 +441,9 @@ def test_http_contract(monkeypatch):
         page = http.get("/players/log")
         assert page.status_code == 200
         assert "Fetched player records" in page.text
+        review = http.get("/api/players/review")
+        assert review.status_code == 200
+        assert "Fetched player records" in review.text
         log = http.get("/api/players/log")
         assert log.status_code == 200
         assert "players" in log.json()
