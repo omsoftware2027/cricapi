@@ -7,7 +7,7 @@ in SQLite so Lovable can run the admin fee flow.
 from __future__ import annotations
 
 from fastapi import FastAPI, APIRouter, HTTPException, Header, Depends
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 import os
@@ -264,6 +264,8 @@ async def root():
             "rankings_teams": "GET /api/rankings/teams",
             "player_stats": "GET /api/players/{player_id}",
             "player_stats_batch": "POST /api/players/batch  {player_ids[] | urls[]}",
+            "player_fetch_log": "GET /api/players/log",
+            "player_fetch_log_page": "GET /players/log",
         },
     }
 
@@ -870,6 +872,19 @@ async def batch(req: BatchRequest, _auth: None = Depends(require_api_token)):
 
 # ---------------- Player leather-ball stats ----------------
 
+@api_router.get("/players/log")
+async def player_fetch_log(
+    limit: int = 500,
+    _auth: None = Depends(require_api_token),
+):
+    """Saved player summaries and the log of player-stat fetches."""
+    from fetch_log import review_payload
+
+    if limit < 1 or limit > 2000:
+        raise HTTPException(status_code=400, detail="limit must be between 1 and 2000")
+    return await asyncio.to_thread(review_payload, limit)
+
+
 @api_router.get("/players/{player_id}")
 async def player_profile(
     player_id: str,
@@ -906,6 +921,14 @@ async def player_batch(
 # ---------------- App setup ----------------
 
 app.include_router(api_router)
+
+
+@app.get("/players/log", response_class=HTMLResponse)
+async def player_fetch_log_page():
+    """Review page for saved player records and the fetch log."""
+    from fetch_log import REVIEW_PAGE
+
+    return HTMLResponse(REVIEW_PAGE)
 
 app.add_middleware(
     CORSMiddleware,

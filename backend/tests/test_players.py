@@ -380,6 +380,27 @@ def test_recent_leather_uses_the_two_year_window_and_keeps_career_stats():
     assert "dob" not in dumped
 
 
+def test_fetch_log_lists_saved_player_summary():
+    body = get_player("2540867", client=client, refresh=True)
+    assert body["leather_ball"]["batting"]["runs"] == 4386
+
+    from fetch_log import review_payload
+
+    review = review_payload()
+    assert review["saved_players"] == 1
+    saved = review["players"][0]
+    assert saved["player_id"] == "2540867"
+    assert saved["name"] == "Aarya Mone"
+    assert saved["career"]["runs"] == 4386
+    assert saved["recent_ok"] is True
+    assert review["fetches"][0]["player_id"] == "2540867"
+    assert review["fetches"][0]["career"]["runs"] == 4386
+    dumped = json.dumps(review)
+    assert "1999-01-01" not in dumped
+    assert "hidden@example.com" not in dumped
+    assert "dob" not in dumped
+
+
 def test_http_contract(monkeypatch):
     monkeypatch.delenv("API_AUTH_TOKEN", raising=False)
     import server
@@ -403,6 +424,7 @@ def test_http_contract(monkeypatch):
         root = http.get("/api/")
         assert root.status_code == 200
         assert "player_stats" in root.json()["endpoints"]
+        assert "player_fetch_log" in root.json()["endpoints"]
         ok = http.get("/api/players/2540867")
         assert ok.status_code == 200
         assert ok.json()["ball_type"] == "LEATHER"
@@ -416,3 +438,10 @@ def test_http_contract(monkeypatch):
         )
         assert batch.status_code == 200
         assert batch.json()["total"] == 1
+        page = http.get("/players/log")
+        assert page.status_code == 200
+        assert "Fetched player records" in page.text
+        log = http.get("/api/players/log")
+        assert log.status_code == 200
+        assert "players" in log.json()
+        assert "fetches" in log.json()

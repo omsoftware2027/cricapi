@@ -400,7 +400,11 @@ def get_player(player_id: str, *, client: Optional[Client] = None, refresh: bool
             payload["cache_hit"] = False
             payload["stale"] = False
     # Career stats stay on the payload. Recent leather form is attached beside them.
-    return attach_recent(payload, client=client, refresh=refresh)
+    payload = attach_recent(payload, client=client, refresh=refresh)
+    from fetch_log import record_fetch
+
+    record_fetch(payload)
+    return payload
 
 
 def fetch_players(values: list, *, client: Optional[Client] = None, refresh: bool = False) -> dict:
